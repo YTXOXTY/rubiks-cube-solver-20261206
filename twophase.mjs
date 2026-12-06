@@ -1,0 +1,514 @@
+// Herbert Kociemba's two-phase algorithm, implemented here from the
+// algorithm's published description (coordinates, move tables, pruning
+// tables, iterative-deepening search). Phase 1 drives the cube into the
+// subgroup H = <U, D, R2, F2, L2, B2> (corners and edges oriented, the four
+// middle-slice edges in the slice); phase 2 finishes inside H. The search
+// is deterministic: it counts nodes, never the clock.
+//
+//   initTables()                                   builds every table once
+//   solve(cube, {maxLength, nodes, first})         {moves, nodes}: shortest
+//          solution found within maxLength moves and `nodes` search nodes;
+//          with `first`, stops at the first solution found
+
+import { Cube, FACE_TURNS } from './cube.mjs';
+
+// ------------------------------------------------------------------ helpers
+
+const binom = (n, k) => {
+  if (k < 0 || k > n) return 0;
+  if (k > n - k) k = n - k;
+  let s = 1;
+  for (let i = n, j = 1; i > n - k; i--, j++) {
+    s *= i;
+    s /= j;
+  }
+  return s;
+};
+const fact = (n) => {
+  let r = 1;
+  for (let i = 2; i <= n; i++) r *= i;
+  return r;
+};
+
+// Apply one quarter turn of `face` to the four raw arrays, in place, using
+// module-level scratch so table building allocates nothing.
+const _cp = new Array(8);
+const _co = new Array(8);
+const _ep = new Array(12);
+const _eo = new Array(12);
+function turnRaw(cp, co, ep, eo, face) {
+  const t = FACE_TURNS[face];
+  for (let p = 0; p < 8; p++) {
+    _cp[p] = cp[t.cp[p]];
+    _co[p] = (co[t.cp[p]] + t.co[p]) % 3;
+  }
+  for (let p = 0; p < 12; p++) {
+    _ep[p] = ep[t.ep[p]];
+    _eo[p] = (eo[t.ep[p]] + t.eo[p]) % 2;
+  }
+  for (let p = 0; p < 8; p++) {
+    cp[p] = _cp[p];
+    co[p] = _co[p];
+  }
+  for (let p = 0; p < 12; p++) {
+    ep[p] = _ep[p];
+    eo[p] = _eo[p];
+  }
+}
+
+// ---------------------------------------------------------------- coordinates
+//
+// A coordinate is a number that names one aspect of a cube state, with a
+// get (state -> number) and a set (number -> state, other aspects left at
+// their solved values, untracked cubies parked at -1).
+//
+//   twist     corner orientations, 0..2186 (base 3 of the first 7 corners)
+//   flip      edge orientations,   0..2047 (base 2 of the first 11 edges)
+//   slicePerm permutation of the 4 slice edges FR FL BL BR, 0..11879:
+//             495 ways to choose their positions x 24 orders. Its quotient
+//             by 24 is the "slice" (which positions hold slice edges); the
+//             remainder is their order inside the slice. Positions are
+//             counted from the far end, so the quotient is 0 exactly when
+//             the slice edges sit in the slice positions (the phase-2 case).
+//   corner6   permutation of corners URF..DLF, 0..20159
+//   edge6     permutation of edges UR..DF,    0..20159
+//   edge3a    permutation of edges UR UF UL,   0..1319
+//   edge3b    permutation of edges UB DR DF,   0..1319
+//
+// The permutation coordinates share one codec: an index packs a combination
+// part (which positions hold the tracked cubies, combinatorial number
+// system) times (k+1)! plus a permutation part (the order of the tracked
+// cubies among those positions, Lehmer code / factorial number system).
+
+function permGet(arr, lo, hi, fromEnd) {
+  const n = arr.length;
+  const m = hi - lo; // tracked cubies: lo..hi, count m+1
+  const seq = [];
+  let a = 0;
+  let x = 0;
+  if (!fromEnd) {
+    for (let j = 0; j < n; j++) {
+      if (arr[j] >= lo && arr[j] <= hi) {
+        a += binom(j, x + 1);
+        seq.push(arr[j]);
+        x++;
+      }
+    }
+  } else {
+    for (let j = n - 1; j >= 0; j--) {
+      if (arr[j] >= lo && arr[j] <= hi) {
+        a += binom(n - 1 - j, x + 1);
+        seq.push(arr[j]);
+        x++;
+      }
+    }
+    seq.reverse();
+  }
+  // Lehmer code of seq against lo..hi.
+  let b = 0;
+  for (let j = 0; j <= m; j++) {
+    let c = 0;
+    for (let t = j + 1; t <= m; t++) if (seq[t] < seq[j]) c++;
+    b += c * fact(m - j);
+  }
+  return a * fact(m + 1) + b;
+}
+
+function permSet(arr, lo, hi, fromEnd, index) {
+  const n = arr.length;
+  const m = hi - lo;
+  const maxB = fact(m + 1);
+  let a = (index / maxB) | 0;
+  let b = index % maxB;
+  // Decode the Lehmer code into the tracked cubies in position order.
+  const remaining = [];
+  for (let v = lo; v <= hi; v++) remaining.push(v);
+  const seq = new Array(m + 1);
+  for (let j = 0; j <= m; j++) {
+    const f = fact(m - j);
+    const d = (b / f) | 0;
+    b %= f;
+    seq[j] = remaining.splice(d, 1)[0];
+  }
+  for (let j = 0; j < n; j++) arr[j] = -1;
+  if (!fromEnd) {
+    // Positions pos_0 < ... < pos_m with sum_t C(pos_t, t+1) = a; scan down.
+    let x = m;
+    for (let j = n - 1; j >= 0; j--) {
+      const c = binom(j, x + 1);
+      if (a >= c) {
+        arr[j] = seq[x];
+        a -= c;
+        x--;
+        if (x < 0) break;
+      }
+    }
+  } else {
+    // Same sum with positions counted from the far end; scan up.
+    let x = m;
+    for (let j = 0; j < n; j++) {
+      const c = binom(n - 1 - j, x + 1);
+      if (a >= c) {
+        arr[j] = seq[m - x];
+        a -= c;
+        x--;
+        if (x < 0) break;
+      }
+    }
+  }
+  return arr;
+}
+
+const twistGet = (c) => {
+  let v = 0;
+  for (let i = 0; i < 7; i++) v = 3 * v + c.co[i];
+  return v;
+};
+const twistSet = (c, v) => {
+  let parity = 0;
+  for (let i = 6; i >= 0; i--) {
+    c.co[i] = v % 3;
+    parity += c.co[i];
+    v = (v / 3) | 0;
+  }
+  c.co[7] = (3 - (parity % 3)) % 3;
+  return c;
+};
+const flipGet = (c) => {
+  let v = 0;
+  for (let i = 0; i < 11; i++) v = 2 * v + c.eo[i];
+  return v;
+};
+const flipSet = (c, v) => {
+  let parity = 0;
+  for (let i = 10; i >= 0; i--) {
+    c.eo[i] = v % 2;
+    parity += c.eo[i];
+    v = (v / 2) | 0;
+  }
+  c.eo[11] = (2 - (parity % 2)) % 2;
+  return c;
+};
+
+// Each coordinate: {size, get(cube), set(cube, index)}.
+const COORDS = {
+  twist: { size: 2187, get: twistGet, set: twistSet },
+  flip: { size: 2048, get: flipGet, set: flipSet },
+  slicePerm: {
+    size: 11880,
+    get: (c) => permGet(c.ep, 8, 11, true),
+    set: (c, v) => permSet(c.ep, 8, 11, true, v),
+  },
+  corner6: {
+    size: 20160,
+    get: (c) => permGet(c.cp, 0, 5, false),
+    set: (c, v) => permSet(c.cp, 0, 5, false, v),
+  },
+  edge6: {
+    size: 20160,
+    get: (c) => permGet(c.ep, 0, 5, false),
+    set: (c, v) => permSet(c.ep, 0, 5, false, v),
+  },
+  edge3a: {
+    size: 1320,
+    get: (c) => permGet(c.ep, 0, 2, false),
+    set: (c, v) => permSet(c.ep, 0, 2, false, v),
+  },
+  edge3b: {
+    size: 1320,
+    get: (c) => permGet(c.ep, 3, 5, false),
+    set: (c, v) => permSet(c.ep, 3, 5, false, v),
+  },
+};
+
+const cornerParity = (c) => {
+  let s = 0;
+  for (let i = 7; i >= 1; i--) for (let j = i - 1; j >= 0; j--) if (c.cp[j] > c.cp[i]) s++;
+  return s % 2;
+};
+
+// ---------------------------------------------------------------------- tables
+
+const N_TWIST = 2187;
+const N_FLIP = 2048;
+const N_SLICE = 495; // ways to choose 4 positions out of 12
+const N_SLICE2 = 24; // orders of 4 slice edges inside the slice
+const N_C6 = 20160;
+const N_E6 = 20160;
+
+// Phase 2's moves: U, U2, U', R2, F2, D, D2, D', L2, B2.
+const MOVES2 = [0, 1, 2, 4, 7, 9, 10, 11, 13, 16];
+const IN_MOVES2 = new Uint8Array(18);
+for (const m of MOVES2) IN_MOVES2[m] = 1;
+
+// The opposite face of each face (U<->D, R<->L, F<->B).
+const OPP = [3, 4, 5, 0, 1, 2];
+// Faces allowed after a move of face `last`: any face but the same one, and
+// an opposite face only when it comes after its partner (U then D, R then
+// L, F then B) so commuting opposite turns are never tried both ways round.
+// `last` 6 means "no previous move".
+function allowedFaces(last) {
+  const out = [];
+  for (let g = 0; g < 6; g++) {
+    if (last !== 6 && (g === last || (g === OPP[last] && last > g))) continue;
+    out.push(g);
+  }
+  return out;
+}
+const NEXT1 = Array.from({ length: 7 }, (_, last) => {
+  const out = [];
+  for (const f of allowedFaces(last)) for (let p = 0; p < 3; p++) out.push(f * 3 + p);
+  return Int8Array.from(out);
+});
+const NEXT2 = Array.from({ length: 7 }, (_, last) => {
+  const out = [];
+  for (const f of allowedFaces(last)) {
+    for (const p of f === 0 || f === 3 ? [0, 1, 2] : [1]) out.push(f * 3 + p);
+  }
+  return Int8Array.from(out);
+});
+// A quarter turn flips corner parity; a half turn leaves it. parity' =
+// parity ^ (power == 1 ? 0 : 1), tabulated per move and incoming parity.
+const PARITY_AFTER = [
+  [1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1],
+  [0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0],
+];
+
+const T = {};
+
+// Move table for one coordinate: table[i*18 + m] = coordinate after move m.
+function buildMoveTable(name) {
+  const coord = COORDS[name];
+  const table = new Int32Array(coord.size * 18);
+  const cube = new Cube();
+  for (let i = 0; i < coord.size; i++) {
+    // Reset the scratch cube to the coordinate's state, other aspects solved
+    // (untracked cubies parked at -1 by permSet where applicable).
+    cube.cp = [0, 1, 2, 3, 4, 5, 6, 7];
+    cube.co = [0, 0, 0, 0, 0, 0, 0, 0];
+    cube.ep = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    cube.eo = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    coord.set(cube, i);
+    for (let f = 0; f < 6; f++) {
+      for (let p = 0; p < 3; p++) {
+        turnRaw(cube.cp, cube.co, cube.ep, cube.eo, f);
+        table[i * 18 + f * 3 + p] = coord.get(cube);
+      }
+      turnRaw(cube.cp, cube.co, cube.ep, cube.eo, f);
+    }
+  }
+  return table;
+}
+
+// Breadth-first pruning table: table[i] = fewest moves from i to 0.
+// `next(i, m)` gives the neighbour of i under move m; `moves` the moves used.
+function buildPrune(size, moves, next) {
+  const table = new Uint8Array(size).fill(255);
+  table[0] = 0;
+  const queue = new Int32Array(size);
+  let head = 0;
+  let tail = 0;
+  queue[tail++] = 0;
+  while (head < tail) {
+    const i = queue[head++];
+    const d = table[i] + 1;
+    for (let k = 0; k < moves.length; k++) {
+      const j = next(i, moves[k]);
+      if (table[j] === 255) {
+        table[j] = d;
+        queue[tail++] = j;
+      }
+    }
+  }
+  return table;
+}
+
+/** Builds every table once. */
+export function initTables() {
+  if (T.ready) return;
+  T.twist = buildMoveTable('twist');
+  T.flip = buildMoveTable('flip');
+  T.slicePerm = buildMoveTable('slicePerm');
+  T.corner6 = buildMoveTable('corner6');
+  T.edge6 = buildMoveTable('edge6');
+  T.edge3a = buildMoveTable('edge3a');
+  T.edge3b = buildMoveTable('edge3b');
+  // edge6 from its two halves: edge3a names where UR UF UL sit, edge3b
+  // where UB DR DF sit; together they place UR..DF. After phase 1 those six
+  // edges sit in the eight non-slice positions, so each half is under 336.
+  T.merge = new Int32Array(336 * 336);
+  const a = new Cube();
+  const b = new Cube();
+  for (let x = 0; x < 336; x++) {
+    for (let y = 0; y < 336; y++) {
+      COORDS.edge3a.set(a, x);
+      COORDS.edge3b.set(b, y);
+      let ok = true;
+      for (let i = 0; i < 8; i++) {
+        if (a.ep[i] !== -1) {
+          if (b.ep[i] !== -1) {
+            ok = false;
+            break;
+          }
+          b.ep[i] = a.ep[i];
+        }
+      }
+      T.merge[x * 336 + y] = ok ? COORDS.edge6.get(b) : -1;
+    }
+  }
+  const allMoves = Array.from({ length: 18 }, (_, m) => m);
+  // Phase-1 distance: twist and flip against the slice, both admissible.
+  T.sliceTwist = buildPrune(N_SLICE * N_TWIST, allMoves, (i, m) => {
+    const slice = i % N_SLICE;
+    const twist = (i / N_SLICE) | 0;
+    return T.twist[twist * 18 + m] * N_SLICE + ((T.slicePerm[slice * N_SLICE2 * 18 + m] / N_SLICE2) | 0);
+  });
+  T.sliceFlip = buildPrune(N_SLICE * N_FLIP, allMoves, (i, m) => {
+    const slice = i % N_SLICE;
+    const flip = (i / N_SLICE) | 0;
+    return T.flip[flip * 18 + m] * N_SLICE + ((T.slicePerm[slice * N_SLICE2 * 18 + m] / N_SLICE2) | 0);
+  });
+  // Phase-2 distance: the two halves of the cube against the slice order.
+  // Here the slice coordinate is the order of the slice edges (0..23); the
+  // slicePerm table at value `slice` (quotient 0) gives the next order.
+  T.sliceCorner6 = buildPrune(N_SLICE2 * N_C6 * 2, MOVES2, (i, m) => {
+    const parity = i % 2;
+    const slice = ((i / 2) | 0) % N_SLICE2;
+    const c = (i / 2 / N_SLICE2) | 0;
+    return (T.corner6[c * 18 + m] * N_SLICE2 + T.slicePerm[slice * 18 + m]) * 2 + PARITY_AFTER[parity][m];
+  });
+  T.sliceEdge6 = buildPrune(N_SLICE2 * N_E6 * 2, MOVES2, (i, m) => {
+    const parity = i % 2;
+    const slice = ((i / 2) | 0) % N_SLICE2;
+    const c = (i / 2 / N_SLICE2) | 0;
+    return (T.edge6[c * 18 + m] * N_SLICE2 + T.slicePerm[slice * 18 + m]) * 2 + PARITY_AFTER[parity][m];
+  });
+  T.ready = true;
+}
+
+// ------------------------------------------------------------------ the search
+
+/**
+ * The shortest solution of `cube` the search finds: phase 1 by iterative
+ * deepening into the subgroup, then for each phase-1 prefix phase 2 inside
+ * the moves left. With `first` it stops at its first solution; otherwise it
+ * keeps going for shorter ones until `nodes` are spent. {moves, nodes};
+ * moves is null when nothing fits maxLength.
+ */
+export function solve(cube, { maxLength = 22, nodes = Infinity, first = false } = {}) {
+  initTables();
+  const flip0 = COORDS.flip.get(cube);
+  const twist0 = COORDS.twist.get(cube);
+  const slicePerm0 = COORDS.slicePerm.get(cube);
+  const slice0 = (slicePerm0 / N_SLICE2) | 0;
+  const parity0 = cornerParity(cube);
+  const corner60 = COORDS.corner6.get(cube);
+  const edge3a0 = COORDS.edge3a.get(cube);
+  const edge3b0 = COORDS.edge3b.get(cube);
+
+  const path = new Int8Array(64);
+  let best = null;
+  let bestLen = maxLength + 1;
+  let spent = 0;
+  let stop = false;
+
+  const dist1 = (flip, twist, slice) =>
+    Math.max(T.sliceFlip[N_SLICE * flip + slice], T.sliceTwist[N_SLICE * twist + slice]);
+  const dist2 = (edge6, corner6, sliceOrder, parity) =>
+    Math.max(
+      T.sliceEdge6[(N_SLICE2 * edge6 + sliceOrder) * 2 + parity],
+      T.sliceCorner6[(N_SLICE2 * corner6 + sliceOrder) * 2 + parity],
+    );
+
+  function phase2(depth, togo, edge6, corner6, sliceOrder, parity, last) {
+    if (++spent > nodes) {
+      stop = true;
+      return false;
+    }
+    if (togo === 0) return dist2(edge6, corner6, sliceOrder, parity) === 0;
+    if (dist2(edge6, corner6, sliceOrder, parity) > togo) return false;
+    const next = NEXT2[last];
+    for (let k = 0; k < next.length; k++) {
+      const m = next[k];
+      path[depth] = m;
+      if (
+        phase2(
+          depth + 1,
+          togo - 1,
+          T.edge6[edge6 * 18 + m],
+          T.corner6[corner6 * 18 + m],
+          T.slicePerm[sliceOrder * 18 + m],
+          PARITY_AFTER[parity][m],
+          (m / 3) | 0,
+        )
+      ) {
+        return true;
+      }
+      if (stop) return false;
+    }
+    return false;
+  }
+
+  function startPhase2(d1) {
+    let corner6 = corner60;
+    let sliceOrder = slicePerm0;
+    let parity = parity0;
+    let edge3a = edge3a0;
+    let edge3b = edge3b0;
+    for (let i = 0; i < d1; i++) {
+      const m = path[i];
+      corner6 = T.corner6[corner6 * 18 + m];
+      sliceOrder = T.slicePerm[sliceOrder * 18 + m];
+      parity = PARITY_AFTER[parity][m];
+      edge3a = T.edge3a[edge3a * 18 + m];
+      edge3b = T.edge3b[edge3b * 18 + m];
+    }
+    const edge6 = T.merge[edge3a * 336 + edge3b];
+    const last = d1 === 0 ? 6 : (path[d1 - 1] / 3) | 0;
+    const d2min = dist2(edge6, corner6, sliceOrder, parity);
+    for (let d2 = d2min; d1 + d2 < bestLen; d2++) {
+      if (phase2(d1, d2, edge6, corner6, sliceOrder, parity, last)) {
+        best = Array.from(path.subarray(0, d1 + d2));
+        bestLen = d1 + d2;
+        if (first) stop = true;
+        return;
+      }
+      if (stop) return;
+    }
+  }
+
+  function phase1(depth, togo, flip, twist, slice, last) {
+    if (++spent > nodes) {
+      stop = true;
+      return;
+    }
+    if (togo === 0) {
+      // In the subgroup; start phase 2 unless the last phase-1 move already
+      // belongs to phase 2 (that solution is found with it there instead).
+      if (dist1(flip, twist, slice) === 0 && (depth === 0 || !IN_MOVES2[path[depth - 1]])) {
+        startPhase2(depth);
+      }
+      return;
+    }
+    if (dist1(flip, twist, slice) > togo) return;
+    const next = NEXT1[last];
+    for (let k = 0; k < next.length; k++) {
+      const m = next[k];
+      path[depth] = m;
+      phase1(
+        depth + 1,
+        togo - 1,
+        T.flip[flip * 18 + m],
+        T.twist[twist * 18 + m],
+        (T.slicePerm[slice * N_SLICE2 * 18 + m] / N_SLICE2) | 0,
+        (m / 3) | 0,
+      );
+      if (stop) return;
+    }
+  }
+
+  for (let d1 = 0; d1 < bestLen && !stop; d1++) {
+    phase1(0, d1, flip0, twist0, slice0, 6);
+  }
+  return { moves: best, nodes: Math.min(spent, nodes) };
+}
