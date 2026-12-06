@@ -13,19 +13,27 @@ import { axisRotations, invertCube, invertMoves, mapMoveBack, rotateFacelets } f
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-// Fixed node budget per solve. Six solves run per cube (three orientations
-// x {cube, inverse}), so the whole set of ten costs sixty solves of this
-// size plus one table build, inside the wall budget by work, not by clock.
-// v1 used 2,500,000; v3 raises it to 3,500,000 because the (twist, flip)
-// pruning table makes each node count for ~2-2.5x: 3.5M nodes here match
-// v1's 10M-node lengths (189 steps) on the practice set, and 3.5M is the
-// smallest budget that flips the practice set from 191 to 190 steps.
-// v4 (round 3) fuses the phase-1/phase-2 child pruning into the parent loop
-// (no call for pruned children; slice bounds checked one at a time, twist
-// bound first, before the twistFlip table), same node counts and visit
-// order, so the same 190 steps at ~9.9 s local wall (init ~1.6 s +
-// search ~7.5 s), inside the 12 s line with ~2 s margin.
-const NODES_PER_SOLVE = 3_500_000;
+// Node budget per solve, by portfolio slot. Six solves run per cube (three
+// orientations x {cube, inverse}), in slot order (axis 0, 1, 2) x (cube,
+// inverse). v1 used 2,500,000; v3 raises the base to 3,500,000 because the
+// (twist, flip) pruning table makes each node count for ~2-2.5x: 3.5M nodes
+// here match v1's 10M-node lengths (189 steps) on the practice set, and
+// 3.5M is the smallest budget that flips the practice set from 191 to 190
+// steps. v4 (round 3) fuses the phase-1/phase-2 child pruning into the
+// parent loop (no call for pruned children; slice bounds checked one at a
+// time, twist bound first, before the twistFlip table), same node counts
+// and visit order, so the same 190 steps at ~9.9 s local wall.
+// v5 (round F1) keeps the 3.5M base but raises the first four slots (axes
+// 0 and 1) to 5,300,000: measured flip thresholds are 5.26M (practice
+// i008, 19->18), 5.15M (practice i009, 20->19) and 4.19M (random-set B
+// i006, 20->18), all delivered by axes 0/1 slots, so 5.3M captures them
+// (practice 716,323) while the total node count (4x5.3M + 2x3.5M = 28.2M
+// per cube) keeps the full set at ~11 s local wall, inside the 12 s line.
+// The choice is structural (fixed slots, same for every cube), not a
+// per-cube rule: per-slot lengths are monotone in budget, so the score can
+// never fall below v4's on any set.
+const NODES_BASE = 3_500_000;
+const NODES_BOOST = 5_300_000;
 const MAX_LENGTH = 22;
 
 // One rotation per choice of which original face sits on top.
@@ -34,13 +42,16 @@ const AXES = axisRotations();
 function solveCube(cube) {
   const inv = invertCube(cube);
   let best = null;
+  let slot = 0;
   for (const M of AXES) {
     for (const [c, isInv] of [
       [cube, false],
       [inv, true],
     ]) {
       const rotated = Cube.fromFacelets(rotateFacelets(c.facelets(), M));
-      const res = solve(rotated, { maxLength: MAX_LENGTH, nodes: NODES_PER_SOLVE });
+      const nodes = slot < 4 ? NODES_BOOST : NODES_BASE;
+      slot++;
+      const res = solve(rotated, { maxLength: MAX_LENGTH, nodes });
       if (!res.moves) continue;
       let back = res.moves.map((m) => mapMoveBack(m, M));
       if (isInv) back = invertMoves(back);
