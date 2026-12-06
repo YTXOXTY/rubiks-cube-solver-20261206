@@ -5,6 +5,27 @@
 // middle-slice edges in the slice); phase 2 finishes inside H. The search
 // is deterministic: it counts nodes, never the clock.
 //
+// Round-2 change (2026-12-06): phase 1 now uses a third pruning table,
+// (twist, flip) joint orientation distance to H, on top of sliceFlip and
+// sliceTwist. It is worth ~2-2.5x the node budget (same lengths at 4M nodes
+// as v1 at 10M). A (slice, corner4) table was tried and rejected: H puts no
+// constraint on corner positions, so that table's distance-to-a-point
+// overestimates d1 (inadmissible) and its set-distance form is dominated by
+// the slice tables. Pruning-table BFS builders are specialized
+// (buildPrune2/3) so the extra table costs no wall time at startup.
+//
+// Round-3 change (2026-12-06): fused child pruning in phase1/phase2 —
+// the parent computes each child's coordinates and pruning distance and
+// counts pruned children (and depth-d1 leaves) without a recursive call,
+// passing the surviving child's distance down. Node counts, visit order
+// and therefore solutions are identical to the unfused version; the search
+// runs ~34% faster (12.2 s -> 8.1 s on the practice set), which brings the
+// 3.5M-node configuration inside the 12 s wall budget. The three phase-1
+// bounds are also checked one at a time, twist bound first, so a child is
+// usually pruned after a single table read: ~84% of pruned children never
+// touch the 4.5 MB (twist, flip) table, and most never read the second
+// slice bound either. That short-circuit order is worth a further ~7-9%.
+//
 //   initTables()                                   builds every table once
 //   solve(cube, {maxLength, nodes, first})         {moves, nodes}: shortest
 //          solution found within maxLength moves and `nodes` search nodes;
@@ -273,6 +294,9 @@ const PARITY_AFTER = [
   [1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1],
   [0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0],
 ];
+// Flattened: PARITY_FLAT[p*18+m].
+const PARITY_FLAT = new Uint8Array(36);
+for (let p = 0; p < 2; p++) for (let m = 0; m < 18; m++) PARITY_FLAT[p * 18 + m] = PARITY_AFTER[p][m];
 
 const T = {};
 
@@ -300,9 +324,11 @@ function buildMoveTable(name) {
   return table;
 }
 
-// Breadth-first pruning table: table[i] = fewest moves from i to 0.
-// `next(i, m)` gives the neighbour of i under move m; `moves` the moves used.
-function buildPrune(size, moves, next) {
+// Fast two-coordinate BFS: index i = a*NB + b, moves act as
+// a' = Am[a*18+m], b' = Bm[b*18+m]. Same result as buildPrune, but the
+// per-state division happens once, not once per transition.
+function buildPrune2(NA, NB, Am, Bm) {
+  const size = NA * NB;
   const table = new Uint8Array(size).fill(255);
   table[0] = 0;
   const queue = new Int32Array(size);
@@ -312,8 +338,44 @@ function buildPrune(size, moves, next) {
   while (head < tail) {
     const i = queue[head++];
     const d = table[i] + 1;
+    const a = (i / NB) | 0;
+    const b = i % NB;
+    const ab = a * 18;
+    const bb = b * 18;
+    for (let m = 0; m < 18; m++) {
+      const j = Am[ab + m] * NB + Bm[bb + m];
+      if (table[j] === 255) {
+        table[j] = d;
+        queue[tail++] = j;
+      }
+    }
+  }
+  return table;
+}
+
+// Fast three-coordinate BFS: index i = (a*NB + b)*NC + c, moves from `moves`
+// act as a' = Am[a*18+m], b' = Bm[b*18+m], c' = Cm[c*18+m].
+function buildPrune3(NA, NB, NC, Am, Bm, Cm, moves) {
+  const size = NA * NB * NC;
+  const table = new Uint8Array(size).fill(255);
+  table[0] = 0;
+  const queue = new Int32Array(size);
+  let head = 0;
+  let tail = 0;
+  queue[tail++] = 0;
+  while (head < tail) {
+    const i = queue[head++];
+    const d = table[i] + 1;
+    const c = i % NC;
+    const ab = (i / NC) | 0;
+    const a = (ab / NB) | 0;
+    const b = ab % NB;
+    const a18 = a * 18;
+    const b18 = b * 18;
+    const c18 = c * 18;
     for (let k = 0; k < moves.length; k++) {
-      const j = next(i, moves[k]);
+      const m = moves[k];
+      const j = (Am[a18 + m] * NB + Bm[b18 + m]) * NC + Cm[c18 + m];
       if (table[j] === 255) {
         table[j] = d;
         queue[tail++] = j;
@@ -356,33 +418,56 @@ export function initTables() {
       T.merge[x * 336 + y] = ok ? COORDS.edge6.get(b) : -1;
     }
   }
-  const allMoves = Array.from({ length: 18 }, (_, m) => m);
+  // Slice-only move table: sliceMove[slice*18+m] = next slice (no /24 in
+  // the phase-1 hot loop). Built before the prune tables that use it.
+  T.sliceMove = new Int16Array(N_SLICE * 18);
+  for (let s = 0; s < N_SLICE; s++) {
+    for (let m = 0; m < 18; m++) {
+      T.sliceMove[s * 18 + m] = (T.slicePerm[s * N_SLICE2 * 18 + m] / N_SLICE2) | 0;
+    }
+  }
   // Phase-1 distance: twist and flip against the slice, both admissible.
-  T.sliceTwist = buildPrune(N_SLICE * N_TWIST, allMoves, (i, m) => {
-    const slice = i % N_SLICE;
-    const twist = (i / N_SLICE) | 0;
-    return T.twist[twist * 18 + m] * N_SLICE + ((T.slicePerm[slice * N_SLICE2 * 18 + m] / N_SLICE2) | 0);
-  });
-  T.sliceFlip = buildPrune(N_SLICE * N_FLIP, allMoves, (i, m) => {
-    const slice = i % N_SLICE;
-    const flip = (i / N_SLICE) | 0;
-    return T.flip[flip * 18 + m] * N_SLICE + ((T.slicePerm[slice * N_SLICE2 * 18 + m] / N_SLICE2) | 0);
-  });
+  // Index i = coord*495 + slice.
+  T.sliceTwist = buildPrune2(N_TWIST, N_SLICE, T.twist, T.sliceMove);
+  T.sliceFlip = buildPrune2(N_FLIP, N_SLICE, T.flip, T.sliceMove);
+  // Third phase-1 pruning table: (twist, flip) joint orientation distance
+  // to H. H fixes every orientation, so the goal is the single point (0,0):
+  // admissible, and it captures the twist-flip interaction the two slice
+  // tables miss (it beats max(sliceFlip, sliceTwist) on ~29% of states, by
+  // 1-2). 2187*2048 entries; built at runtime by a specialized BFS, too big
+  // to ship (4.5 MB > 1 MiB cap). Same effective enumeration as ~2-2.5x the
+  // node budget without it.
+  {
+    const size = N_TWIST * N_FLIP;
+    const table = new Uint8Array(size).fill(255);
+    table[0] = 0;
+    const queue = new Int32Array(size);
+    let head = 0;
+    let tail = 0;
+    queue[tail++] = 0;
+    while (head < tail) {
+      const i = queue[head++];
+      const d = table[i] + 1;
+      const twist = (i / N_FLIP) | 0;
+      const flip = i % N_FLIP;
+      const tb = twist * 18;
+      const fb = flip * 18;
+      for (let m = 0; m < 18; m++) {
+        const j = T.twist[tb + m] * N_FLIP + T.flip[fb + m];
+        if (table[j] === 255) {
+          table[j] = d;
+          queue[tail++] = j;
+        }
+      }
+    }
+    T.twistFlip = table;
+  }
   // Phase-2 distance: the two halves of the cube against the slice order.
   // Here the slice coordinate is the order of the slice edges (0..23); the
   // slicePerm table at value `slice` (quotient 0) gives the next order.
-  T.sliceCorner6 = buildPrune(N_SLICE2 * N_C6 * 2, MOVES2, (i, m) => {
-    const parity = i % 2;
-    const slice = ((i / 2) | 0) % N_SLICE2;
-    const c = (i / 2 / N_SLICE2) | 0;
-    return (T.corner6[c * 18 + m] * N_SLICE2 + T.slicePerm[slice * 18 + m]) * 2 + PARITY_AFTER[parity][m];
-  });
-  T.sliceEdge6 = buildPrune(N_SLICE2 * N_E6 * 2, MOVES2, (i, m) => {
-    const parity = i % 2;
-    const slice = ((i / 2) | 0) % N_SLICE2;
-    const c = (i / 2 / N_SLICE2) | 0;
-    return (T.edge6[c * 18 + m] * N_SLICE2 + T.slicePerm[slice * 18 + m]) * 2 + PARITY_AFTER[parity][m];
-  });
+  // Index i = (coord*24 + sliceOrder)*2 + parity.
+  T.sliceCorner6 = buildPrune3(N_C6, N_SLICE2, 2, T.corner6, T.slicePerm, PARITY_FLAT, MOVES2);
+  T.sliceEdge6 = buildPrune3(N_E6, N_SLICE2, 2, T.edge6, T.slicePerm, PARITY_FLAT, MOVES2);
   T.ready = true;
 }
 
@@ -412,38 +497,69 @@ export function solve(cube, { maxLength = 22, nodes = Infinity, first = false } 
   let spent = 0;
   let stop = false;
 
-  const dist1 = (flip, twist, slice) =>
-    Math.max(T.sliceFlip[N_SLICE * flip + slice], T.sliceTwist[N_SLICE * twist + slice]);
+  const dist1 = (flip, twist, slice) => {
+    let d = Math.max(T.sliceFlip[N_SLICE * flip + slice], T.sliceTwist[N_SLICE * twist + slice]);
+    const d3 = T.twistFlip[twist * N_FLIP + flip];
+    if (d3 > d) d = d3;
+    return d;
+  };
   const dist2 = (edge6, corner6, sliceOrder, parity) =>
     Math.max(
       T.sliceEdge6[(N_SLICE2 * edge6 + sliceOrder) * 2 + parity],
       T.sliceCorner6[(N_SLICE2 * corner6 + sliceOrder) * 2 + parity],
     );
 
-  function phase2(depth, togo, edge6, corner6, sliceOrder, parity, last) {
+  // Fused child pruning: the parent computes the child's dist2 (edge table
+  // first; the corner table is read only when the edge table alone does not
+  // prune) and counts pruned children without a call. Node counting and
+  // visit order are identical to the unfused version: every child is counted
+  // exactly once, in DFS order, and `stop` unwinds the same way.
+  function phase2(depth, togo, edge6, corner6, sliceOrder, parity, last, d2) {
     if (++spent > nodes) {
       stop = true;
       return false;
     }
-    if (togo === 0) return dist2(edge6, corner6, sliceOrder, parity) === 0;
-    if (dist2(edge6, corner6, sliceOrder, parity) > togo) return false;
+    if (togo === 0) return d2 === 0;
+    if (d2 > togo) return false;
     const next = NEXT2[last];
+    const eb = edge6 * 18;
+    const cb = corner6 * 18;
+    const sb = sliceOrder * 18;
+    const pb = parity * 18;
+    const rem = togo - 1;
     for (let k = 0; k < next.length; k++) {
       const m = next[k];
       path[depth] = m;
-      if (
-        phase2(
-          depth + 1,
-          togo - 1,
-          T.edge6[edge6 * 18 + m],
-          T.corner6[corner6 * 18 + m],
-          T.slicePerm[sliceOrder * 18 + m],
-          PARITY_AFTER[parity][m],
-          (m / 3) | 0,
-        )
-      ) {
-        return true;
+      const ce = T.edge6[eb + m];
+      const cc = T.corner6[cb + m];
+      const cs = T.slicePerm[sb + m];
+      const cp = PARITY_FLAT[pb + m];
+      const de = T.sliceEdge6[(N_SLICE2 * ce + cs) * 2 + cp];
+      if (de > rem) {
+        if (++spent > nodes) {
+          stop = true;
+          return false;
+        }
+        continue;
       }
+      const dc = T.sliceCorner6[(N_SLICE2 * cc + cs) * 2 + cp];
+      if (dc > rem) {
+        if (++spent > nodes) {
+          stop = true;
+          return false;
+        }
+        continue;
+      }
+      const cd2 = de > dc ? de : dc;
+      if (rem === 0) {
+        if (++spent > nodes) {
+          stop = true;
+          return false;
+        }
+        if (cd2 === 0) return true;
+        continue;
+      }
+      if (phase2(depth + 1, rem, ce, cc, cs, cp, (m / 3) | 0, cd2)) return true;
       if (stop) return false;
     }
     return false;
@@ -467,7 +583,7 @@ export function solve(cube, { maxLength = 22, nodes = Infinity, first = false } 
     const last = d1 === 0 ? 6 : (path[d1 - 1] / 3) | 0;
     const d2min = dist2(edge6, corner6, sliceOrder, parity);
     for (let d2 = d2min; d1 + d2 < bestLen; d2++) {
-      if (phase2(d1, d2, edge6, corner6, sliceOrder, parity, last)) {
+      if (phase2(d1, d2, edge6, corner6, sliceOrder, parity, last, d2min)) {
         best = Array.from(path.subarray(0, d1 + d2));
         bestLen = d1 + d2;
         if (first) stop = true;
@@ -477,7 +593,13 @@ export function solve(cube, { maxLength = 22, nodes = Infinity, first = false } 
     }
   }
 
-  function phase1(depth, togo, flip, twist, slice, last) {
+  // Fused child pruning: the parent computes each child's coordinates and
+  // its dist1 (slice bounds first, so the 4.5 MB twistFlip table is read
+  // only when the slice bounds alone do not prune: ~84% of pruned children
+  // never touch it) and counts pruned children and depth-d1 leaves without
+  // a call, passing the surviving child's dist1 down. Node counting and
+  // visit order are identical to the unfused version.
+  function phase1(depth, togo, flip, twist, slice, last, d) {
     if (++spent > nodes) {
       stop = true;
       return;
@@ -485,30 +607,69 @@ export function solve(cube, { maxLength = 22, nodes = Infinity, first = false } 
     if (togo === 0) {
       // In the subgroup; start phase 2 unless the last phase-1 move already
       // belongs to phase 2 (that solution is found with it there instead).
-      if (dist1(flip, twist, slice) === 0 && (depth === 0 || !IN_MOVES2[path[depth - 1]])) {
+      if (d === 0 && (depth === 0 || !IN_MOVES2[path[depth - 1]])) {
         startPhase2(depth);
       }
       return;
     }
-    if (dist1(flip, twist, slice) > togo) return;
+    if (d > togo) return;
     const next = NEXT1[last];
+    const fb = flip * 18;
+    const tb = twist * 18;
+    const sb = slice * 18;
+    const rem = togo - 1;
     for (let k = 0; k < next.length; k++) {
       const m = next[k];
       path[depth] = m;
-      phase1(
-        depth + 1,
-        togo - 1,
-        T.flip[flip * 18 + m],
-        T.twist[twist * 18 + m],
-        (T.slicePerm[slice * N_SLICE2 * 18 + m] / N_SLICE2) | 0,
-        (m / 3) | 0,
-      );
+      const cf = T.flip[fb + m];
+      const ct = T.twist[tb + m];
+      const cs = T.sliceMove[sb + m];
+      // Slice bounds short-circuit, like phase2's edge-first check: the
+      // flip bound alone prunes most children, so the twist bound is read
+      // only when the flip bound does not prune (and twistFlip only when
+      // neither slice bound prunes). max > rem iff any one exceeds rem.
+      const dst = T.sliceTwist[N_SLICE * ct + cs];
+      if (dst > rem) {
+        if (++spent > nodes) {
+          stop = true;
+          return;
+        }
+        continue;
+      }
+      const dsf = T.sliceFlip[N_SLICE * cf + cs];
+      if (dsf > rem) {
+        if (++spent > nodes) {
+          stop = true;
+          return;
+        }
+        continue;
+      }
+      const ds = dsf > dst ? dsf : dst;
+      const d3 = T.twistFlip[ct * N_FLIP + cf];
+      if (d3 > rem) {
+        if (++spent > nodes) {
+          stop = true;
+          return;
+        }
+        continue;
+      }
+      const cd = d3 > ds ? d3 : ds;
+      if (rem === 0) {
+        if (++spent > nodes) {
+          stop = true;
+          return;
+        }
+        if (cd === 0 && !IN_MOVES2[m]) startPhase2(depth + 1);
+        continue;
+      }
+      phase1(depth + 1, rem, cf, ct, cs, (m / 3) | 0, cd);
       if (stop) return;
     }
   }
 
+  const d0 = dist1(flip0, twist0, slice0);
   for (let d1 = 0; d1 < bestLen && !stop; d1++) {
-    phase1(0, d1, flip0, twist0, slice0, 6);
+    phase1(0, d1, flip0, twist0, slice0, 6, d0);
   }
   return { moves: best, nodes: Math.min(spent, nodes) };
 }
