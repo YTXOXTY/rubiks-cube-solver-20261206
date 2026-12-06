@@ -16,9 +16,16 @@ const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 // Fixed node budget per solve. Six solves run per cube (three orientations
 // x {cube, inverse}), so the whole set of ten costs sixty solves of this
 // size plus one table build, inside the wall budget by work, not by clock.
-// Measured on the practice set: 2.5M nodes per solve scores 700,906 in
-// 8.5 s; larger budgets find nothing shorter there.
-const NODES_PER_SOLVE = 2_500_000;
+// v1 used 2,500,000; v3 raises it to 3,500,000 because the (twist, flip)
+// pruning table makes each node count for ~2-2.5x: 3.5M nodes here match
+// v1's 10M-node lengths (189 steps) on the practice set, and 3.5M is the
+// smallest budget that flips the practice set from 191 to 190 steps.
+// v4 (round 3) fuses the phase-1/phase-2 child pruning into the parent loop
+// (no call for pruned children; slice bounds checked one at a time, twist
+// bound first, before the twistFlip table), same node counts and visit
+// order, so the same 190 steps at ~9.9 s local wall (init ~1.6 s +
+// search ~7.5 s), inside the 12 s line with ~2 s margin.
+const NODES_PER_SOLVE = 3_500_000;
 const MAX_LENGTH = 22;
 
 // One rotation per choice of which original face sits on top.
