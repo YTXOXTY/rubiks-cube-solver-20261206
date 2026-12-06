@@ -51,6 +51,20 @@ const fact = (n) => {
   return r;
 };
 
+// Precomputed binomial / factorial tables (n <= 12) and scratch arrays so
+// the permutation codec allocates nothing while building move tables.
+const BINOM_T = new Int16Array(13 * 13);
+for (let n = 0; n <= 12; n++) {
+  let c = 1;
+  for (let k = 0; k <= n; k++) {
+    BINOM_T[n * 13 + k] = c;
+    c = (c * (n - k)) / (k + 1);
+  }
+}
+const FACT_T = [1, 1, 2, 6, 24, 120, 720, 5040, 40320, 362880, 3628800, 39916800, 479001600];
+const _seq = new Array(12);
+const _rem = new Array(12);
+
 // Apply one quarter turn of `face` to the four raw arrays, in place, using
 // module-level scratch so table building allocates nothing.
 const _cp = new Array(8);
@@ -104,59 +118,65 @@ function turnRaw(cp, co, ep, eo, face) {
 function permGet(arr, lo, hi, fromEnd) {
   const n = arr.length;
   const m = hi - lo; // tracked cubies: lo..hi, count m+1
-  const seq = [];
+  const seq = _seq;
   let a = 0;
   let x = 0;
   if (!fromEnd) {
     for (let j = 0; j < n; j++) {
       if (arr[j] >= lo && arr[j] <= hi) {
-        a += binom(j, x + 1);
-        seq.push(arr[j]);
+        a += BINOM_T[j * 13 + x + 1];
+        seq[x] = arr[j];
         x++;
       }
     }
   } else {
     for (let j = n - 1; j >= 0; j--) {
       if (arr[j] >= lo && arr[j] <= hi) {
-        a += binom(n - 1 - j, x + 1);
-        seq.push(arr[j]);
+        a += BINOM_T[(n - 1 - j) * 13 + x + 1];
+        seq[x] = arr[j];
         x++;
       }
     }
-    seq.reverse();
+    // reverse only the filled prefix
+    for (let l = 0, r = x - 1; l < r; l++, r--) {
+      const t = seq[l]; seq[l] = seq[r]; seq[r] = t;
+    }
   }
   // Lehmer code of seq against lo..hi.
   let b = 0;
   for (let j = 0; j <= m; j++) {
     let c = 0;
     for (let t = j + 1; t <= m; t++) if (seq[t] < seq[j]) c++;
-    b += c * fact(m - j);
+    b += c * FACT_T[m - j];
   }
-  return a * fact(m + 1) + b;
+  return a * FACT_T[m + 1] + b;
 }
 
 function permSet(arr, lo, hi, fromEnd, index) {
   const n = arr.length;
   const m = hi - lo;
-  const maxB = fact(m + 1);
+  const maxB = FACT_T[m + 1];
   let a = (index / maxB) | 0;
   let b = index % maxB;
   // Decode the Lehmer code into the tracked cubies in position order.
-  const remaining = [];
-  for (let v = lo; v <= hi; v++) remaining.push(v);
-  const seq = new Array(m + 1);
+  const remaining = _rem;
+  for (let v = lo; v <= hi; v++) remaining[v - lo] = v;
+  let nRem = m + 1;
+  const seq = _seq;
   for (let j = 0; j <= m; j++) {
-    const f = fact(m - j);
+    const f = FACT_T[m - j];
     const d = (b / f) | 0;
     b %= f;
-    seq[j] = remaining.splice(d, 1)[0];
+    seq[j] = remaining[d];
+    for (let t = d; t < nRem - 1; t++) remaining[t] = remaining[t + 1];
+    nRem--;
   }
   for (let j = 0; j < n; j++) arr[j] = -1;
   if (!fromEnd) {
     // Positions pos_0 < ... < pos_m with sum_t C(pos_t, t+1) = a; scan down.
     let x = m;
     for (let j = n - 1; j >= 0; j--) {
-      const c = binom(j, x + 1);
+      const c = BINOM_T[j * 13 + x + 1];
       if (a >= c) {
         arr[j] = seq[x];
         a -= c;
@@ -168,7 +188,7 @@ function permSet(arr, lo, hi, fromEnd, index) {
     // Same sum with positions counted from the far end; scan up.
     let x = m;
     for (let j = 0; j < n; j++) {
-      const c = binom(n - 1 - j, x + 1);
+      const c = BINOM_T[(n - 1 - j) * 13 + x + 1];
       if (a >= c) {
         arr[j] = seq[m - x];
         a -= c;
@@ -299,26 +319,63 @@ const PARITY_FLAT = new Uint8Array(36);
 for (let p = 0; p < 2; p++) for (let m = 0; m < 18; m++) PARITY_FLAT[p * 18 + m] = PARITY_AFTER[p][m];
 
 const T = {};
+// 4-bit packing for pruning tables (all values are 0..14, verified): halves
+// table bytes, improving cache residency. nib(t, i) reads entry i.
+function pack4(u8) {
+  const out = new Uint8Array((u8.length + 1) >> 1);
+  for (let i = 0; i < u8.length; i++) out[i >> 1] |= u8[i] << ((i & 1) << 2);
+  return out;
+}
+const nib = (t, i) => (t[i >> 1] >> ((i & 1) << 2)) & 15;
+
 
 // Move table for one coordinate: table[i*18 + m] = coordinate after move m.
+// Two passes: first compute only the quarter turns (one turnRaw + get per
+// face), then derive the half and counter-quarter turns by table lookup
+// (applying a quarter turn twice / three times). Identical values to the
+// direct method, about half the turnRaw/get work. Exception: edge6, whose
+// coordinate range (20160) is only the in-H subset of the full 665280 -
+// a quarter turn of a non-H face leaves that subset, so composition through
+// the table is invalid there and edge6 is built directly (its out-of-H
+// entries are never read: phase 2 and its prune BFS stay inside H).
 function buildMoveTable(name) {
   const coord = COORDS[name];
-  const table = new Int32Array(coord.size * 18);
+  const table = new Uint16Array(coord.size * 18);
   const cube = new Cube();
-  for (let i = 0; i < coord.size; i++) {
-    // Reset the scratch cube to the coordinate's state, other aspects solved
-    // (untracked cubies parked at -1 by permSet where applicable).
-    cube.cp = [0, 1, 2, 3, 4, 5, 6, 7];
-    cube.co = [0, 0, 0, 0, 0, 0, 0, 0];
-    cube.ep = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
-    cube.eo = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    coord.set(cube, i);
-    for (let f = 0; f < 6; f++) {
-      for (let p = 0; p < 3; p++) {
-        turnRaw(cube.cp, cube.co, cube.ep, cube.eo, f);
-        table[i * 18 + f * 3 + p] = coord.get(cube);
+  const reset = () => {
+    for (let k = 0; k < 8; k++) { cube.cp[k] = k; cube.co[k] = 0; }
+    for (let k = 0; k < 12; k++) { cube.ep[k] = k; cube.eo[k] = 0; }
+  };
+  if (name === 'edge6') {
+    // Only MOVES2 entries are ever read (phase 2 and its prune BFS); build
+    // just those: U/D all powers, R/F/L/B half turns only.
+    const need = [0, 1, 2, 4, 7, 9, 10, 11, 13, 16];
+    for (let i = 0; i < coord.size; i++) {
+      for (const mm of need) {
+        reset();
+        coord.set(cube, i);
+        const f = (mm / 3) | 0;
+        const times = (mm % 3) + 1;
+        for (let k = 0; k < times; k++) turnRaw(cube.cp, cube.co, cube.ep, cube.eo, f);
+        table[i * 18 + mm] = coord.get(cube);
       }
+    }
+    return table;
+  }
+  for (let i = 0; i < coord.size; i++) {
+    for (let f = 0; f < 6; f++) {
+      reset();
+      coord.set(cube, i);
       turnRaw(cube.cp, cube.co, cube.ep, cube.eo, f);
+      table[i * 18 + f * 3] = coord.get(cube);
+    }
+  }
+  for (let i = 0; i < coord.size; i++) {
+    for (let f = 0; f < 6; f++) {
+      const q = table[i * 18 + f * 3];
+      const h = table[q * 18 + f * 3];
+      table[i * 18 + f * 3 + 1] = h;
+      table[i * 18 + f * 3 + 2] = table[h * 18 + f * 3];
     }
   }
   return table;
@@ -428,8 +485,8 @@ export function initTables() {
   }
   // Phase-1 distance: twist and flip against the slice, both admissible.
   // Index i = coord*495 + slice.
-  T.sliceTwist = buildPrune2(N_TWIST, N_SLICE, T.twist, T.sliceMove);
-  T.sliceFlip = buildPrune2(N_FLIP, N_SLICE, T.flip, T.sliceMove);
+  T.sliceTwist = pack4(buildPrune2(N_TWIST, N_SLICE, T.twist, T.sliceMove));
+  T.sliceFlip = pack4(buildPrune2(N_FLIP, N_SLICE, T.flip, T.sliceMove));
   // Third phase-1 pruning table: (twist, flip) joint orientation distance
   // to H. H fixes every orientation, so the goal is the single point (0,0):
   // admissible, and it captures the twist-flip interaction the two slice
@@ -445,6 +502,7 @@ export function initTables() {
     let head = 0;
     let tail = 0;
     queue[tail++] = 0;
+    const twM = T.twist, flM = T.flip;
     while (head < tail) {
       const i = queue[head++];
       const d = table[i] + 1;
@@ -453,21 +511,21 @@ export function initTables() {
       const tb = twist * 18;
       const fb = flip * 18;
       for (let m = 0; m < 18; m++) {
-        const j = T.twist[tb + m] * N_FLIP + T.flip[fb + m];
+        const j = twM[tb + m] * N_FLIP + flM[fb + m];
         if (table[j] === 255) {
           table[j] = d;
           queue[tail++] = j;
         }
       }
     }
-    T.twistFlip = table;
+    T.twistFlip = pack4(table);
   }
   // Phase-2 distance: the two halves of the cube against the slice order.
   // Here the slice coordinate is the order of the slice edges (0..23); the
   // slicePerm table at value `slice` (quotient 0) gives the next order.
   // Index i = (coord*24 + sliceOrder)*2 + parity.
-  T.sliceCorner6 = buildPrune3(N_C6, N_SLICE2, 2, T.corner6, T.slicePerm, PARITY_FLAT, MOVES2);
-  T.sliceEdge6 = buildPrune3(N_E6, N_SLICE2, 2, T.edge6, T.slicePerm, PARITY_FLAT, MOVES2);
+  T.sliceCorner6 = pack4(buildPrune3(N_C6, N_SLICE2, 2, T.corner6, T.slicePerm, PARITY_FLAT, MOVES2));
+  T.sliceEdge6 = pack4(buildPrune3(N_E6, N_SLICE2, 2, T.edge6, T.slicePerm, PARITY_FLAT, MOVES2));
   T.ready = true;
 }
 
@@ -482,6 +540,11 @@ export function initTables() {
  */
 export function solve(cube, { maxLength = 22, nodes = Infinity, first = false } = {}) {
   initTables();
+  const twistMove = T.twist, flipMove = T.flip, sliceMove = T.sliceMove,
+    slicePermMove = T.slicePerm, corner6Move = T.corner6, edge6Move = T.edge6,
+    edge3aMove = T.edge3a, edge3bMove = T.edge3b, sliceTwist = T.sliceTwist,
+    sliceFlip = T.sliceFlip, twistFlip = T.twistFlip, sliceEdge6 = T.sliceEdge6,
+    sliceCorner6 = T.sliceCorner6, mergeTab = T.merge;
   const flip0 = COORDS.flip.get(cube);
   const twist0 = COORDS.twist.get(cube);
   const slicePerm0 = COORDS.slicePerm.get(cube);
@@ -498,15 +561,15 @@ export function solve(cube, { maxLength = 22, nodes = Infinity, first = false } 
   let stop = false;
 
   const dist1 = (flip, twist, slice) => {
-    let d = Math.max(T.sliceFlip[N_SLICE * flip + slice], T.sliceTwist[N_SLICE * twist + slice]);
-    const d3 = T.twistFlip[twist * N_FLIP + flip];
+    let d = Math.max(nib(sliceFlip, N_SLICE * flip + slice), nib(sliceTwist, N_SLICE * twist + slice));
+    const d3 = nib(twistFlip, twist * N_FLIP + flip);
     if (d3 > d) d = d3;
     return d;
   };
   const dist2 = (edge6, corner6, sliceOrder, parity) =>
     Math.max(
-      T.sliceEdge6[(N_SLICE2 * edge6 + sliceOrder) * 2 + parity],
-      T.sliceCorner6[(N_SLICE2 * corner6 + sliceOrder) * 2 + parity],
+      nib(sliceEdge6, (N_SLICE2 * edge6 + sliceOrder) * 2 + parity),
+      nib(sliceCorner6, (N_SLICE2 * corner6 + sliceOrder) * 2 + parity),
     );
 
   // Fused child pruning: the parent computes the child's dist2 (edge table
@@ -529,12 +592,11 @@ export function solve(cube, { maxLength = 22, nodes = Infinity, first = false } 
     const rem = togo - 1;
     for (let k = 0; k < next.length; k++) {
       const m = next[k];
-      path[depth] = m;
-      const ce = T.edge6[eb + m];
-      const cc = T.corner6[cb + m];
-      const cs = T.slicePerm[sb + m];
+      const ce = edge6Move[eb + m];
+      const cs = slicePermMove[sb + m];
       const cp = PARITY_FLAT[pb + m];
-      const de = T.sliceEdge6[(N_SLICE2 * ce + cs) * 2 + cp];
+      const ie = (N_SLICE2 * ce + cs) * 2 + cp;
+      const de = (sliceEdge6[ie >> 1] >> ((ie & 1) << 2)) & 15;
       if (de > rem) {
         if (++spent > nodes) {
           stop = true;
@@ -542,7 +604,9 @@ export function solve(cube, { maxLength = 22, nodes = Infinity, first = false } 
         }
         continue;
       }
-      const dc = T.sliceCorner6[(N_SLICE2 * cc + cs) * 2 + cp];
+      const cc = corner6Move[cb + m];
+      const ic = (N_SLICE2 * cc + cs) * 2 + cp;
+      const dc = (sliceCorner6[ic >> 1] >> ((ic & 1) << 2)) & 15;
       if (dc > rem) {
         if (++spent > nodes) {
           stop = true;
@@ -551,6 +615,7 @@ export function solve(cube, { maxLength = 22, nodes = Infinity, first = false } 
         continue;
       }
       const cd2 = de > dc ? de : dc;
+      path[depth] = m;
       if (rem === 0) {
         if (++spent > nodes) {
           stop = true;
@@ -573,13 +638,13 @@ export function solve(cube, { maxLength = 22, nodes = Infinity, first = false } 
     let edge3b = edge3b0;
     for (let i = 0; i < d1; i++) {
       const m = path[i];
-      corner6 = T.corner6[corner6 * 18 + m];
-      sliceOrder = T.slicePerm[sliceOrder * 18 + m];
+      corner6 = corner6Move[corner6 * 18 + m];
+      sliceOrder = slicePermMove[sliceOrder * 18 + m];
       parity = PARITY_AFTER[parity][m];
-      edge3a = T.edge3a[edge3a * 18 + m];
-      edge3b = T.edge3b[edge3b * 18 + m];
+      edge3a = edge3aMove[edge3a * 18 + m];
+      edge3b = edge3bMove[edge3b * 18 + m];
     }
-    const edge6 = T.merge[edge3a * 336 + edge3b];
+    const edge6 = mergeTab[edge3a * 336 + edge3b];
     const last = d1 === 0 ? 6 : (path[d1 - 1] / 3) | 0;
     const d2min = dist2(edge6, corner6, sliceOrder, parity);
     for (let d2 = d2min; d1 + d2 < bestLen; d2++) {
@@ -620,15 +685,14 @@ export function solve(cube, { maxLength = 22, nodes = Infinity, first = false } 
     const rem = togo - 1;
     for (let k = 0; k < next.length; k++) {
       const m = next[k];
-      path[depth] = m;
-      const cf = T.flip[fb + m];
-      const ct = T.twist[tb + m];
-      const cs = T.sliceMove[sb + m];
+      const ct = twistMove[tb + m];
+      const cs = sliceMove[sb + m];
       // Slice bounds short-circuit, like phase2's edge-first check: the
       // flip bound alone prunes most children, so the twist bound is read
       // only when the flip bound does not prune (and twistFlip only when
       // neither slice bound prunes). max > rem iff any one exceeds rem.
-      const dst = T.sliceTwist[N_SLICE * ct + cs];
+      const it = N_SLICE * ct + cs;
+      const dst = (sliceTwist[it >> 1] >> ((it & 1) << 2)) & 15;
       if (dst > rem) {
         if (++spent > nodes) {
           stop = true;
@@ -636,7 +700,9 @@ export function solve(cube, { maxLength = 22, nodes = Infinity, first = false } 
         }
         continue;
       }
-      const dsf = T.sliceFlip[N_SLICE * cf + cs];
+      const cf = flipMove[fb + m];
+      const isf = N_SLICE * cf + cs;
+      const dsf = (sliceFlip[isf >> 1] >> ((isf & 1) << 2)) & 15;
       if (dsf > rem) {
         if (++spent > nodes) {
           stop = true;
@@ -645,7 +711,8 @@ export function solve(cube, { maxLength = 22, nodes = Infinity, first = false } 
         continue;
       }
       const ds = dsf > dst ? dsf : dst;
-      const d3 = T.twistFlip[ct * N_FLIP + cf];
+      const i3 = ct * N_FLIP + cf;
+      const d3 = (twistFlip[i3 >> 1] >> ((i3 & 1) << 2)) & 15;
       if (d3 > rem) {
         if (++spent > nodes) {
           stop = true;
@@ -654,6 +721,7 @@ export function solve(cube, { maxLength = 22, nodes = Infinity, first = false } 
         continue;
       }
       const cd = d3 > ds ? d3 : ds;
+      path[depth] = m;
       if (rem === 0) {
         if (++spent > nodes) {
           stop = true;
